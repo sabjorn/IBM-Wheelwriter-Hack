@@ -13,6 +13,9 @@ arduino-cli upload  --fqbn esp32:esp32:esp32 -p /dev/cu.usbserial-XXXX esp32_tel
 screen /dev/cu.usbserial-XXXX 115200
 ```
 
+Control keys once connected: `^]` toggles the raw bus monitor, `^\` switches
+the arbitration strategy, `^_` prints a status line.
+
 ## The bus
 
 The expansion port carries a single open-collector wire shared by the Function
@@ -129,10 +132,68 @@ your receive path inverts, set `WW_RX_INVERTED` to 1 in `ww_bus.h`.
 Do not feed the typewriter's 5 V to the ESP32; power it from USB, which is how
 the host talks to it anyway.
 
-**There is no separate "bus busy" line, and none is needed.** The bus being low
-*is* the busy indication: a device holds it low for the start bit and for every
-zero. Arbitration is therefore "wait until the line has been continuously high
-for a few bit times, then transmit", which is what `ww_bus_wait_free()` does.
+## Sharing the bus
+
+There is no separate "bus busy" line — nothing in the expansion port or in any
+published implementation has one — and there is no clock. The only thing
+readable is the wire's own level, and that level *is* the data. That splits the
+arbitration problem in two, and the halves are not equally easy:
+
+**"Is somebody driving right now?"** is a genuine state read. Idle is high and
+the bus is open-collector, so a low line proves somebody is transmitting. Both
+modes below check it.
+
+**"Is a multi-word command in progress?"** cannot be read from the level at
+all, because between the words of a command the line returns to idle high and
+is indistinguishable from a free bus. Nor can it be inferred from a timer.
+Measured on this machine, from the captures in `software/python_scripts`:
+
+| idle gaps | min | max |
+|---|---|---|
+| **within** one command | 26 µs | **112 µs** |
+| **between** commands | **123 µs** | 438 µs |
+
+Those ranges nearly touch, so no threshold separates them. The answer has to
+come from protocol state — and the receive decoder already has it, because it
+knows exactly where it is in the sequence it is reading.
+
+Both strategies are built, switchable at run time with `^\` so they can be
+compared on real hardware:
+
+| `WW_ARB_TIMED` | `WW_ARB_PROTOCOL` (default) |
+|---|---|
+| Before each word, require the line high for `WW_BUS_FREE_US` (16 µs). | Also wait until `ww_sniffer_busy()` reports no command in flight. |
+| Acquires per word. | Acquires once per host character — a command sequence is the real atomic unit, so a newline's return and line feed cannot be split. |
+| Low latency, never blocks. | Printing pauses while somebody is typing. |
+| **Will sometimes inject a word into the middle of somebody else's command.** | Correct as far as a tapped device can be. |
+
+`^_` prints a status line with the mode, the framing-error count and how often
+arbitration had to wait or gave up, which is what to watch when comparing them.
+
+For commands whose opcode the decoder does not recognise there is no sequence
+length to count down, so the bus is additionally presumed busy for
+`WW_INTERFRAME_US` (150 µs) after the last word seen — longer than the largest
+intra-command gap above, shorter than the smallest inter-command gap.
+
+### What neither mode fixes
+
+- **No collision detection.** Once RMT begins clocking out a frame we are blind
+  for 58.7 µs and cannot abort. If a key is struck in the window where we
+  commit to transmitting, the frame is corrupted and nobody notices. There is a
+  path here that is currently unused: the capture channel is on a separate pin
+  and keeps running during our own transmission, so our echo could be compared
+  against what the bus actually showed and the command retried on mismatch.
+- **Our own sequences are not atomic on the wire.** Holding the bus across a
+  character stops *us* from interleaving, but between our words the Function
+  Board can still start a command and split ours. Nothing short of a real
+  arbitration line prevents that.
+
+The reason the reference implementation does not face any of this is that it is
+**interposed** between the Function and Printer boards rather than tapped onto
+one wire — on each segment it is the only master, so the question never arises.
+A tapped third device on a shared wire with no arbitration protocol is
+best-effort by construction. If you want guaranteed behaviour, interposing with
+two UARTs is the way.
 
 ## How the firmware is laid out
 
@@ -174,13 +235,9 @@ level shifter, or wrong timing.
 ### Known limitation
 
 Because we are tapped onto the bus, the receiver also sees everything we
-transmit, plus the replies to it. The firmware discards captured traffic
-around its own transmissions (`ww_bus_rx_flush()`), so **keystrokes made while
-the host is printing can be lost**. The bus is half-duplex and a human typing
-into a moving carrier would collide anyway — the original printer option card
-had the same property — but if you want real buffering, the thing to do is
-interpose between the Function and Printer boards with two UARTs rather than
-tap a single wire.
+transmit, plus the replies to it. The firmware discards captured traffic while
+it holds the bus, so **keystrokes made while the host is printing can be
+lost**. See "Sharing the bus" above for why, and what a fix would take.
 
 Local echo is free and unavoidable: the typewriter prints what you type by
 itself. The host must not echo received characters back, or everything gets

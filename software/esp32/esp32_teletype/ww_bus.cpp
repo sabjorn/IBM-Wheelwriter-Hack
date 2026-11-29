@@ -12,6 +12,13 @@
 
 static rmt_item32_t    tx_items[WW_TX_ITEMS];
 static RingbufHandle_t rx_ringbuf = NULL;
+static ww_arb_mode_t   arb_mode   = WW_ARB_DEFAULT;
+
+void ww_bus_set_arbitration(ww_arb_mode_t mode) { arb_mode = mode; }
+ww_arb_mode_t ww_bus_arbitration(void)          { return arb_mode; }
+const char *ww_bus_arbitration_name(void) {
+    return arb_mode == WW_ARB_PROTOCOL ? "protocol" : "timed";
+}
 
 // ---------------------------------------------------------------------------
 void ww_bus_init(void) {

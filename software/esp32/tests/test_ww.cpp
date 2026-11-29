@@ -3,6 +3,10 @@
 //  2. real oscilloscope captures -> decoder -> sniffer -> expected character
 #include "../esp32_teletype/ww_codec.h"
 #include "../esp32_teletype/ww_protocol.h"
+#include "../esp32_teletype/ww_bus.h"
+
+extern uint32_t fake_micros;
+extern ww_arb_mode_t stub_arb_mode;
 
 #include <cstdio>
 #include <cstdlib>
@@ -177,6 +181,132 @@ static void test_tables(void) {
     CHECK(ambiguous == 2, "expected exactly 2 known-ambiguous codes, found %d", ambiguous);
 }
 
+
+// ---------------------------------------------------------------------------
+// Arbitration: "is a transaction in progress" must come from decoded protocol
+// state, not from how long the line has been quiet.  On this machine the idle
+// gaps inside a command (26-112 us) and between commands (123-438 us) nearly
+// touch, so a timer cannot tell them apart -- these tests pin down that the
+// decoder can.
+// ---------------------------------------------------------------------------
+static void feed(const uint16_t *words, size_t n) {
+    for (size_t i = 0; i < n; i++) ww_sniffer_feed(words[i]);
+}
+
+static void test_busy_tracking(void) {
+    printf("bus-busy tracking from protocol state\n");
+
+    // A complete print-character command, with the Printer Board's replies.
+    const uint16_t cmd[] = {0x121, 0x000, 0x003, 0x000, 0x001, 0x000, 0x00A, 0x000};
+
+    ww_protocol_init();
+    fake_micros += 10 * WW_INTERFRAME_US;
+    CHECK(!ww_sniffer_busy(), "idle bus reported busy");
+
+    // Mid-command, and the line has been quiet far longer than any timer
+    // threshold would tolerate.  Protocol state must still say busy.
+    ww_sniffer_feed(cmd[0]);                        // attention
+    CHECK(ww_sniffer_busy(), "busy not set after the attention word");
+    ww_sniffer_feed(cmd[1]);                        // its reply
+    fake_micros += 10 * WW_INTERFRAME_US;           // a very long quiet gap
+    CHECK(ww_sniffer_busy(),
+          "mid-command bus reported free after a long quiet gap -- this is "
+          "exactly the case a timer gets wrong");
+
+    // Walk out the rest of the command; it must stay busy throughout.
+    for (size_t i = 2; i < sizeof cmd / sizeof *cmd - 1; i++) {
+        ww_sniffer_feed(cmd[i]);
+        CHECK(ww_sniffer_busy(), "went free at word %zu of the command", i);
+    }
+    ww_sniffer_feed(cmd[7]);                        // final reply
+
+    // Sequence complete: now only the interframe guard holds the bus.
+    CHECK(ww_sniffer_busy(), "interframe guard not applied after a command");
+    fake_micros += WW_INTERFRAME_US + 10;
+    CHECK(!ww_sniffer_busy(), "still busy well past the interframe guard");
+}
+
+static void test_busy_unknown_opcode(void) {
+    printf("bus-busy fallback for an unrecognised opcode\n");
+
+    // 0x0AA is not an opcode the decoder knows, so there is no sequence length
+    // to count down and only the interframe guard applies.
+    const uint16_t cmd[] = {0x121, 0x000, 0x0AA, 0x000};
+
+    ww_protocol_init();
+    fake_micros += 10 * WW_INTERFRAME_US;
+    feed(cmd, sizeof cmd / sizeof *cmd);
+
+    CHECK(ww_sniffer_busy(), "unknown command not covered by the guard");
+    fake_micros += WW_INTERFRAME_US / 2;
+    CHECK(ww_sniffer_busy(), "guard expired early");
+    fake_micros += WW_INTERFRAME_US;
+    CHECK(!ww_sniffer_busy(), "guard never expired");
+}
+
+static void test_arbitration_gate(void) {
+    printf("arbitration gate in both modes\n");
+
+    // WW_ARB_PROTOCOL must refuse to print into a command in flight.  There is
+    // no traffic on the stubbed bus, so the decoder stays mid-command and the
+    // acquire can only time out.
+    stub_arb_mode = WW_ARB_PROTOCOL;
+    ww_protocol_init();
+    ww_sniffer_feed(0x121);
+    CHECK(ww_sniffer_busy(), "precondition: bus should be busy");
+    CHECK(!ww_putc('a'), "protocol mode printed into a command in flight");
+    CHECK(ww_arb_timeouts() == 1, "expected 1 arbitration timeout, got %u",
+          (unsigned)ww_arb_timeouts());
+
+    // Once the bus is quiet it prints.
+    ww_protocol_init();
+    fake_micros += 10 * WW_INTERFRAME_US;
+    CHECK(ww_putc('a'), "protocol mode refused to print on an idle bus");
+    CHECK(ww_arb_timeouts() == 0, "unexpected timeout on an idle bus");
+
+    // WW_ARB_TIMED does not consult the decoder at all, so it barges in.  That
+    // is the behaviour being compared against, not an endorsement of it.
+    stub_arb_mode = WW_ARB_TIMED;
+    ww_protocol_init();
+    ww_sniffer_feed(0x121);
+    CHECK(ww_sniffer_busy(), "precondition: bus should be busy");
+    CHECK(ww_putc('a'), "timed mode unexpectedly blocked");
+    CHECK(ww_arb_timeouts() == 0, "timed mode should never time out");
+
+    stub_arb_mode = WW_ARB_PROTOCOL;                // restore the default
+}
+
+static void test_column_tracking(void) {
+    printf("carrier tracking through print, space, tab and return\n");
+    stub_arb_mode = WW_ARB_TIMED;                   // keep the gate out of it
+    ww_protocol_init();
+
+    CHECK(ww_column() == 1, "column should start at 1, got %u", ww_column());
+    for (int i = 0; i < 5; i++) ww_putc('x');
+    CHECK(ww_column() == 6, "after 5 chars expected column 6, got %u", ww_column());
+    CHECK(ww_microspaces() == 5 * WW_USPACES_PER_CHAR,
+          "expected %d microspaces, got %u", 5 * WW_USPACES_PER_CHAR, ww_microspaces());
+
+    ww_putc(' ');
+    CHECK(ww_column() == 7, "space did not advance the column");
+    ww_putc('\t');                                  // from column 7 to column 9
+    CHECK(ww_column() == 9, "tab should reach column 9, got %u", ww_column());
+    ww_putc('\b');
+    CHECK(ww_column() == 8, "backspace did not retreat the column");
+
+    ww_putc('\r');
+    CHECK(ww_column() == 1 && ww_microspaces() == 0,
+          "carriage return did not return to the left margin");
+
+    // A CR immediately followed by an LF is one newline, not two.
+    ww_putc('x');
+    ww_putc('\r');
+    ww_putc('\n');
+    CHECK(ww_column() == 1, "CR LF left the carrier off the margin");
+
+    stub_arb_mode = WW_ARB_PROTOCOL;
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
     char a[512], b[512];
@@ -186,6 +316,10 @@ int main(int argc, char **argv) {
     test_roundtrip();
     test_back_to_back();
     test_tables();
+    test_busy_tracking();
+    test_busy_unknown_opcode();
+    test_arbitration_gate();
+    test_column_tracking();
     test_capture(a, 'a', "the letter a typed on the keyboard");
     test_capture(b, 'b', "the letter b typed on the keyboard");
 

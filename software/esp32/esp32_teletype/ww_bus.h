@@ -55,6 +55,47 @@
 #error "WW_RMT_CLK_DIV and WW_CODEC_TICK_HZ disagree about the tick rate"
 #endif
 
+// --- arbitration -----------------------------------------------------------
+// Two strategies, switchable at run time so they can be compared on real
+// hardware.  There is no busy line on this bus and no clock: the only thing
+// readable is the wire's own level, and that level *is* the data.  A low line
+// does prove somebody is driving (idle is high, open collector), and both
+// strategies check that.  The hard part is the other question -- whether a
+// multi-word command is in progress -- because between the words of a command
+// the line returns to idle high and is indistinguishable from a free bus.
+//
+// WW_ARB_TIMED     answers it with a timer: before each word, require the bus
+//                  to have been continuously high for WW_BUS_FREE_US.  Cheap
+//                  and low latency, but measured on this machine the idle gaps
+//                  *inside* a command run 26-112 us while the gaps *between*
+//                  commands run 123-438 us.  Those ranges nearly touch, so no
+//                  threshold separates them, and this mode will sometimes
+//                  inject a word into the middle of somebody else's command.
+//
+// WW_ARB_PROTOCOL  answers it from decoded protocol state instead: the receive
+//                  decoder already knows where it is in a command sequence, so
+//                  wait until it reports nothing in flight.  It also acquires
+//                  once per host character rather than once per word, since a
+//                  command sequence is the real atomic unit.  As correct as a
+//                  tapped device can be; the cost is that printing pauses
+//                  while somebody is typing.
+//
+// Neither can detect a collision: once RMT starts clocking out a frame we are
+// blind for 58.7 us and cannot abort.  See README.md.
+typedef enum {
+    WW_ARB_TIMED    = 0,
+    WW_ARB_PROTOCOL = 1
+} ww_arb_mode_t;
+
+#define WW_ARB_DEFAULT          WW_ARB_PROTOCOL
+
+// How long to wait for the bus to go quiet before giving up on a character.
+#define WW_ARB_TIMEOUT_US       250000UL
+
+void          ww_bus_set_arbitration(ww_arb_mode_t mode);
+ww_arb_mode_t ww_bus_arbitration(void);
+const char   *ww_bus_arbitration_name(void);
+
 // --- timing knobs ----------------------------------------------------------
 // How long the bus must be continuously idle before we consider it ours.
 #define WW_BUS_FREE_US          16      // ~3 bit times

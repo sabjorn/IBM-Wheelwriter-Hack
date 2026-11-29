@@ -13,6 +13,11 @@
 // therefore free, and the host must not echo back what it receives or every
 // character will be struck twice.
 //
+// Control keys from the host:
+//      ^]  toggle the raw bus monitor (dump every 9-bit word as hex)
+//      ^\  switch bus arbitration between "timed" and "protocol"
+//      ^_  print a status line
+//
 // See README.md in this directory for the bus protocol and the wiring.
 // ---------------------------------------------------------------------------
 
@@ -21,53 +26,61 @@
 
 #define HOST_BAUD       115200
 
-// Printing a character takes four acknowledged words, and a carriage return
+#define KEY_MONITOR     0x1D        // ^]
+#define KEY_ARB         0x1C        // ^backslash
+#define KEY_STATUS      0x1F        // ^_
+
+// Printing a character takes several acknowledged words, and a carriage return
 // waits on the carrier motor.  Bound how long one pass through loop() will
 // spend printing so that keystrokes are still drained promptly.
 #define TX_BUDGET_US    50000UL
 
-// Set true to also dump every raw bus word as hex, which is what you want when
-// checking wiring or decoding a command that is not understood yet.
 static bool monitor_mode = false;
+
+// ---------------------------------------------------------------------------
+static void dump_word(uint16_t word) {
+    if (monitor_mode) Serial.printf("[%03X]", word);
+}
+
+static void status(void) {
+    Serial.printf("\r\n# arbitration %s | monitor %s | framing errors %u"
+                  " | bus waits %u, timeouts %u | column %u\r\n",
+                  ww_bus_arbitration_name(),
+                  monitor_mode ? "on" : "off",
+                  (unsigned)ww_bus_framing_errors(),
+                  (unsigned)ww_arb_waits(),
+                  (unsigned)ww_arb_timeouts(),
+                  (unsigned)ww_column());
+}
 
 // ---------------------------------------------------------------------------
 void setup() {
     Serial.begin(HOST_BAUD);
     ww_bus_init();
     ww_protocol_init();
+    ww_set_word_monitor(dump_word);
 
     Serial.println();
     Serial.println("# Wheelwriter teletype ready.");
     Serial.printf("# bus %lu baud, 9 data bits; read on GPIO%d, driven on GPIO%d\r\n",
                   WW_BAUD, (int)WW_RX_PIN, (int)WW_TX_PIN);
-    Serial.println("# Send ^] (or press Code+Erase) to toggle the raw bus monitor.");
+    Serial.println("# ^] bus monitor   ^\\ arbitration mode   ^_ status");
+    status();
 }
 
 // ---------------------------------------------------------------------------
-// Drain everything the bus has produced, decode keystrokes and hand them to
-// the host.
+// Hand decoded keystrokes to the host.
 // ---------------------------------------------------------------------------
 static void poll_bus(void) {
-    uint16_t word;
+    ww_pump();
 
-    while (ww_bus_recv(&word)) {
-        if (monitor_mode) {
-            Serial.printf("[%03X]", word);
-        }
-
-        char c = ww_sniffer_feed(word);
-        if (c == 0) continue;
-
-        if ((uint8_t)c == WW_KEY_TOGGLE_MODE) {     // Code+Erase
+    char c;
+    while (ww_getkey(&c)) {
+        if ((uint8_t)c == WW_KEY_TOGGLE_MODE) {         // Code+Erase
             monitor_mode = !monitor_mode;
-            Serial.printf("\r\n# monitor %s, framing errors %u\r\n",
-                          monitor_mode ? "on" : "off",
-                          (unsigned)ww_bus_framing_errors());
-            continue;
-        }
-
-        if (c == '\r') {
-            Serial.print("\r\n");                   // C Rtn reads as a newline
+            status();
+        } else if (c == '\r') {
+            Serial.print("\r\n");                       // C Rtn reads as newline
         } else {
             Serial.write((uint8_t)c);
         }
@@ -81,32 +94,32 @@ static void poll_host(void) {
     uint32_t start = micros();
 
     while (Serial.available() > 0) {
-        int ch = Serial.peek();
+        int ch = Serial.read();
         if (ch < 0) break;
 
-        if (ch == 0x1D) {                           // ^] toggles the monitor
-            Serial.read();
-            monitor_mode = !monitor_mode;
-            Serial.printf("\r\n# monitor %s, framing errors %u\r\n",
-                          monitor_mode ? "on" : "off",
-                          (unsigned)ww_bus_framing_errors());
-            continue;
+        switch (ch) {
+            case KEY_MONITOR:
+                monitor_mode = !monitor_mode;
+                status();
+                continue;
+
+            case KEY_ARB:
+                ww_bus_set_arbitration(
+                    ww_bus_arbitration() == WW_ARB_PROTOCOL ? WW_ARB_TIMED
+                                                            : WW_ARB_PROTOCOL);
+                ww_arb_reset_stats();
+                status();
+                continue;
+
+            case KEY_STATUS:
+                status();
+                continue;
         }
 
-        Serial.read();
-        bool ok = ww_putc((char)ch);
-
-        // Our own transmissions and the replies to them come back through the
-        // capture channel.  Drop them so they are not decoded as keystrokes.
-        ww_bus_rx_flush();
-        ww_sniffer_reset();
-
-        if (!ok) {
-            Serial.printf("\r\n# bus timeout printing 0x%02X\r\n", ch);
-            // The sequence may have been left half-sent; let the bus settle,
-            // and stop here rather than spending the acknowledge timeout again
-            // on every character still buffered.
-            ww_bus_wait_free(WW_BUS_FREE_US, WW_BUS_FREE_TIMEOUT_US);
+        if (!ww_putc((char)ch)) {
+            Serial.printf("\r\n# bus unavailable printing 0x%02X\r\n", ch);
+            // Stop here rather than spending the timeout again on every
+            // character still buffered.
             break;
         }
 

@@ -89,6 +89,41 @@ uint16_t ww_column(void);           // 1-based column
 char ww_sniffer_feed(uint16_t word);
 void ww_sniffer_reset(void);
 
+// --- the receive pump ------------------------------------------------------
+// Drain the bus, run every word through the sniffer and queue the keystrokes
+// it yields.  Call it often from the main loop; the WW_ARB_PROTOCOL
+// arbitration wait also calls it, so the decoder's idea of what is on the bus
+// stays current even while a print is blocked waiting for the bus.
+void ww_pump(void);
+
+// Pop the next decoded keystroke.  Non-blocking.
+bool ww_getkey(char *c);
+
+// Raw-word callback, for the bus monitor.  Called from ww_pump() for every
+// word seen on the wire, ours included.  Pass NULL to disable.
+void ww_set_word_monitor(void (*fn)(uint16_t word));
+
+// --- arbitration -----------------------------------------------------------
+// True while a command is in flight on the bus.  This is the state-based
+// answer to "is the bus in use": not the line level, which goes back to idle
+// high between the words of a command, but where the receive decoder has got
+// to in the sequence it is reading.  WW_ARB_PROTOCOL gates transmission on it.
+//
+// For an opcode the decoder does not recognise there is no sequence length to
+// count down, so the bus is additionally presumed busy for WW_INTERFRAME_US
+// after the last word seen.  That guard is longer than the longest idle gap
+// measured inside a command (112 us) and shorter than the shortest gap
+// measured between commands (123 us) -- those two ranges nearly touch, which
+// is exactly why a timer alone cannot do this job.
+#define WW_INTERFRAME_US    150
+
+bool ww_sniffer_busy(void);
+
+// Counters for comparing the two arbitration modes on real hardware.
+uint32_t ww_arb_waits(void);        // times a print had to wait for the bus
+uint32_t ww_arb_timeouts(void);     // times it gave up waiting
+void     ww_arb_reset_stats(void);
+
 #define WW_KEY_TOGGLE_MODE  0xF0
 
 // Printwheel code to ASCII, and back.  Printwheel codes are positions on the

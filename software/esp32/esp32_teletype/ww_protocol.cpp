@@ -82,24 +82,118 @@ static inline void line_pop(void) {
     if (line_len) line_len--;
 }
 
+uint16_t ww_microspaces(void) { return uspace_count; }
+uint16_t ww_column(void)      { return (uint16_t)(uspace_count / WW_USPACES_PER_CHAR + 1); }
+
+// ---------------------------------------------------------------------------
+// Receive pump, keystroke queue and raw-word monitor.
+// ---------------------------------------------------------------------------
+#define WW_KEYQ_SIZE 64                         // power of two
+static char     keyq[WW_KEYQ_SIZE];
+static uint8_t  keyq_head = 0, keyq_tail = 0;
+static void   (*word_monitor)(uint16_t) = NULL;
+
+// Non-zero while we are the one driving the bus.  Everything the capture
+// channel picks up in that window is our own echo and the replies to it, so it
+// must not be decoded as somebody's keystrokes.
+static uint8_t  tx_depth = 0;
+
+static uint32_t arb_waits = 0, arb_timeouts = 0;
+
+void ww_set_word_monitor(void (*fn)(uint16_t)) { word_monitor = fn; }
+uint32_t ww_arb_waits(void)    { return arb_waits; }
+uint32_t ww_arb_timeouts(void) { return arb_timeouts; }
+void ww_arb_reset_stats(void)  { arb_waits = arb_timeouts = 0; }
+
+void ww_pump(void) {
+    uint16_t word;
+    while (ww_bus_recv(&word)) {
+        if (word_monitor) word_monitor(word);
+        // Still drained, so the ring buffer cannot overflow, but not decoded.
+        if (tx_depth) continue;
+
+        char c = ww_sniffer_feed(word);
+        if (c == 0) continue;
+        uint8_t next = (uint8_t)((keyq_head + 1) & (WW_KEYQ_SIZE - 1));
+        if (next == keyq_tail) continue;        // queue full; drop
+        keyq[keyq_head] = c;
+        keyq_head = next;
+    }
+}
+
+bool ww_getkey(char *c) {
+    if (keyq_head == keyq_tail) return false;
+    *c = keyq[keyq_tail];
+    keyq_tail = (uint8_t)((keyq_tail + 1) & (WW_KEYQ_SIZE - 1));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Acquire the bus for one command sequence, and release it afterwards.
+//
+// In WW_ARB_TIMED this does nothing beyond the per-word line check inside
+// ww_bus_send(), which is the original behaviour.  In WW_ARB_PROTOCOL it waits
+// until the receive decoder reports no command in flight, so we do not inject
+// a word into the middle of somebody else's sequence.
+//
+// Nested: ww_putc() wraps a whole host character, and the primitives it calls
+// wrap themselves, so only the outermost acquires and releases.
+// ---------------------------------------------------------------------------
+static bool tx_begin(void) {
+    if (tx_depth > 0) {                         // already held by an outer call
+        tx_depth++;
+        return true;
+    }
+
+    // Note the ordering: ww_sniffer_busy() reports "not busy" whenever we hold
+    // the bus ourselves, so tx_depth must not be raised until after the wait,
+    // or the gate would switch itself off.
+    if (ww_bus_arbitration() == WW_ARB_PROTOCOL) {
+        uint32_t start = micros();
+        bool waited = false;
+        while (ww_sniffer_busy()) {
+            ww_pump();                          // keep the decoder current
+            waited = true;
+            if (micros() - start >= WW_ARB_TIMEOUT_US) {
+                arb_timeouts++;
+                return false;
+            }
+        }
+        if (waited) arb_waits++;
+    }
+
+    tx_depth = 1;
+    return true;
+}
+
+static void tx_end(void) {
+    if (tx_depth == 0 || --tx_depth > 0) return;
+
+    // Our own echo and the replies to it are still in the capture stream.
+    ww_bus_rx_flush();
+    ww_sniffer_reset();
+}
+
 void ww_protocol_init(void) {
     uspace_count = 0;
     line_len = 0;
     swallow_lf = false;
+    keyq_head = keyq_tail = 0;
+    tx_depth = 0;
+    ww_arb_reset_stats();
     ww_sniffer_reset();
 }
-
-uint16_t ww_microspaces(void) { return uspace_count; }
-uint16_t ww_column(void)      { return (uint16_t)(uspace_count / WW_USPACES_PER_CHAR + 1); }
 
 // ---------------------------------------------------------------------------
 // Send a sequence of words, stopping at the first one that is not
 // acknowledged.
 // ---------------------------------------------------------------------------
 static bool send_seq(const uint16_t *words, uint8_t count) {
+    if (!tx_begin()) return false;
     for (uint8_t i = 0; i < count; i++) {
-        if (!ww_bus_send_wait(words[i])) return false;
+        if (!ww_bus_send_wait(words[i])) { tx_end(); return false; }
     }
+    tx_end();
     return true;
 }
 
@@ -142,41 +236,46 @@ static bool move_paper(bool up, uint8_t ulines) {
 // ---------------------------------------------------------------------------
 bool ww_print_char(char c, uint8_t attr) {
     if ((uint8_t)c < 0x20 || (uint8_t)c > 0x7E) return false;
+    if (!tx_begin()) return false;
+
+    bool ok = true;
 
     // Wrap before striking, so the carrier never runs into the right stop.
     if (uspace_count + WW_USPACES_PER_CHAR > WW_RIGHT_STOP) {
-        if (!ww_carriage_return()) return false;
-        if (!ww_linefeed()) return false;
+        ok = ww_carriage_return() && ww_linefeed();
     }
 
     uint8_t code = (uint8_t)ww_ascii_to_printwheel[(uint8_t)c - 0x20];
 
-    if (!ww_bus_send_wait(WW_ATTENTION)) return false;
-    if (!ww_bus_send_wait(WW_OP_PRINT)) return false;
-    if (!ww_bus_send_wait(code)) return false;
+    ok = ok && ww_bus_send_wait(WW_ATTENTION);
+    ok = ok && ww_bus_send_wait(WW_OP_PRINT);
+    ok = ok && ww_bus_send_wait(code);
 
     // Underlining: strike the character, advance nothing, strike '_'.
     if ((attr & WW_ATTR_UNDERLINE) && c != ' ') {
-        if (!ww_bus_send_wait(0x000)) return false;
-        if (!ww_bus_send_wait(WW_ATTENTION)) return false;
-        if (!ww_bus_send_wait(WW_OP_PRINT)) return false;
-        if (!ww_bus_send_wait((uint8_t)ww_ascii_to_printwheel['_' - 0x20])) return false;
+        ok = ok && ww_bus_send_wait(0x000);
+        ok = ok && ww_bus_send_wait(WW_ATTENTION);
+        ok = ok && ww_bus_send_wait(WW_OP_PRINT);
+        ok = ok && ww_bus_send_wait((uint8_t)ww_ascii_to_printwheel['_' - 0x20]);
     }
 
     // Bold: strike again one microspace over, then make up the difference.
     if (attr & WW_ATTR_BOLD) {
-        if (!ww_bus_send_wait(0x001)) return false;
-        if (!ww_bus_send_wait(WW_ATTENTION)) return false;
-        if (!ww_bus_send_wait(WW_OP_PRINT)) return false;
-        if (!ww_bus_send_wait(code)) return false;
-        if (!ww_bus_send_wait(WW_USPACES_PER_CHAR - 1)) return false;
+        ok = ok && ww_bus_send_wait(0x001);
+        ok = ok && ww_bus_send_wait(WW_ATTENTION);
+        ok = ok && ww_bus_send_wait(WW_OP_PRINT);
+        ok = ok && ww_bus_send_wait(code);
+        ok = ok && ww_bus_send_wait(WW_USPACES_PER_CHAR - 1);
     } else {
-        if (!ww_bus_send_wait(WW_USPACES_PER_CHAR)) return false;
+        ok = ok && ww_bus_send_wait(WW_USPACES_PER_CHAR);
     }
 
-    uspace_count += WW_USPACES_PER_CHAR;
-    line_push(c);
-    return true;
+    if (ok) {
+        uspace_count += WW_USPACES_PER_CHAR;
+        line_push(c);
+    }
+    tx_end();
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -184,7 +283,8 @@ bool ww_print_char(char c, uint8_t attr) {
 // ---------------------------------------------------------------------------
 bool ww_erase_char(char c) {
     if ((uint8_t)c < 0x20 || (uint8_t)c > 0x7E) return ww_backspace();
-    if (!move_carrier(false, WW_USPACES_PER_CHAR)) return false;
+    if (!tx_begin()) return false;
+    if (!move_carrier(false, WW_USPACES_PER_CHAR)) { tx_end(); return false; }
 
     uint16_t words[4] = {
         WW_ATTENTION,
@@ -192,11 +292,12 @@ bool ww_erase_char(char c) {
         (uint16_t)(uint8_t)ww_ascii_to_printwheel[(uint8_t)c - 0x20],
         0x000                               // advance nothing after striking
     };
-    if (!send_seq(words, 4)) return false;
+    if (!send_seq(words, 4)) { tx_end(); return false; }
 
     // The carrier is left standing on the character just erased, so the next
     // one printed replaces it.  move_carrier() already debited uspace_count.
     line_pop();
+    tx_end();
     return true;
 }
 
@@ -250,41 +351,56 @@ bool ww_putc(char c) {
     bool was_cr = swallow_lf;
     swallow_lf = false;
 
+    // One host character is the real atomic unit on this bus: hold it across
+    // every command the character expands into, so that a newline's carriage
+    // return and line feed cannot be split apart by somebody's keystroke.
+    if (!tx_begin()) return false;
+
+    bool ok = true;
     switch ((uint8_t)c) {
         case '\r':
             swallow_lf = true;
-            return ww_carriage_return() && ww_linefeed();
+            ok = ww_carriage_return() && ww_linefeed();
+            break;
 
         case '\n':
-            if (was_cr) return true;        // second half of a CR LF pair
-            return ww_carriage_return() && ww_linefeed();
+            if (!was_cr) {                              // else 2nd half of CR LF
+                ok = ww_carriage_return() && ww_linefeed();
+            }
+            break;
 
         case '\t': {
             // Advance to the next eight-column tab stop.
             uint16_t col = ww_column();                 // 1-based
-            uint8_t spaces = (uint8_t)(8 - ((col - 1) % 8));
-            return ww_horizontal_tab(spaces);
+            ok = ww_horizontal_tab((uint8_t)(8 - ((col - 1) % 8)));
+            break;
         }
 
         case '\b':
-            return ww_backspace();
+            ok = ww_backspace();
+            break;
 
         case 0x7F:                                      // DEL: back up and erase
-            if (line_len == 0) return ww_backspace();   // nothing known to erase
-            return ww_erase_char(line_buf[line_len - 1]);
+            ok = line_len ? ww_erase_char(line_buf[line_len - 1]) : ww_backspace();
+            break;
 
         case '\a':                                      // BEL: spin the wheel
-            return ww_spin();
+            ok = ww_spin();
+            break;
 
         case ' ':
-            return ww_space();
+            ok = ww_space();
+            break;
 
         default:
             if ((uint8_t)c >= 0x21 && (uint8_t)c <= 0x7E) {
-                return ww_print_char(c, WW_ATTR_NONE);
+                ok = ww_print_char(c, WW_ATTR_NONE);
             }
-            return true;                                // ignore other controls
+            break;                                      // ignore other controls
     }
+
+    tx_end();
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -298,11 +414,31 @@ bool ww_putc(char c) {
 static bool     expect_reply = false;
 static uint8_t  keystate     = 0xFF;
 static uint16_t last_word    = 0;
+static uint32_t last_word_us = 0;       // when the last bus word was decoded
 
 void ww_sniffer_reset(void) {
     expect_reply = false;
     keystate = 0xFF;
     last_word = 0;
+    // Deliberately not clearing last_word_us: the bus was genuinely busy a
+    // moment ago, and the interframe guard should still apply.
+}
+
+// ---------------------------------------------------------------------------
+// The state-based answer to "is the bus in use".  Not the line level -- that
+// returns to idle high between the words of a command and so cannot tell a
+// transaction in progress from a free bus -- but how far the receive decoder
+// has got through the sequence it is reading.
+// ---------------------------------------------------------------------------
+bool ww_sniffer_busy(void) {
+    if (tx_depth) return false;                 // we are the one transmitting
+
+    // Mid-sequence in a command we recognise, or a reply is still owed.
+    if (keystate != 0xFF || expect_reply) return true;
+
+    // Commands we do not recognise have no length to count down, so fall back
+    // to a guard longer than any gap measured inside a command.
+    return (micros() - last_word_us) < WW_INTERFRAME_US;
 }
 
 // Control characters produced by Code+key combinations.  The Function Board
@@ -432,6 +568,8 @@ static char decode_function_word(uint16_t word) {
 }
 
 char ww_sniffer_feed(uint16_t word) {
+    last_word_us = micros();
+
     // Only the attention word has bit 8 set, so it re-anchors which board is
     // speaking even if we joined the conversation mid-command.
     if (word & 0x100) {
